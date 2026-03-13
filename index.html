@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>武汉市房价空间预测与可视化系统</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+
+    <style>
+        body { margin: 0; padding: 0; display: flex; height: 100vh; font-family: 'Microsoft YaHei', sans-serif;}
+        /* 左侧控制面板和图表区 */
+        #sidebar { width: 350px; background-color: #f8f9fa; padding: 20px; box-shadow: 2px 0 5px rgba(0,0,0,0.1); z-index: 1000; overflow-y: auto;}
+        /* 右侧地图区 */
+        #map { flex: 1; height: 100%; }
+        
+        h2 { font-size: 1.2rem; color: #333; }
+        .card { background: white; padding: 15px; border-radius: 8px; margin-bottom: 20px; box-shadow: 0 2px 4px rgba(0,0,0,0.05);}
+    </style>
+</head>
+<body>
+
+    <div id="sidebar">
+        <h2>📊 武汉市房价预测系统</h2>
+        
+        <div class="card">
+            <h3>模型性能对比 (R²)</h3>
+            <div id="chart-r2" style="width: 100%; height: 200px;"></div>
+        </div>
+
+        <div class="card" id="info-panel">
+            <h3>🖱️ 交互预测</h3>
+            <p style="color: #666; font-size: 0.9rem;">请在右侧地图上点击任意小区的圆点，查看该位置的 GWR 局部回归系数并进行房价预测。</p>
+            <div id="prediction-result" style="font-weight: bold; color: #d32f2f; margin-top: 10px;"></div>
+        </div>
+        <div class="card" id="calculator-panel" style="display: none;">
+            <h3 style="margin-top: 0;">🧮 实时房价预测</h3>
+            <p style="font-size: 0.85rem; color: #666; margin-bottom: 15px;">
+                当前预测小区 ID: <span id="calc-id" style="font-weight: bold; color: #2196F3;">未选择</span><br>
+                <i style="font-size: 0.8em;">(滑动调整各项特征，0代表武汉市平均水平)</i>
+            </p>
+
+            <div class="slider-group">
+                <label>距学校距离: <span id="val-school">0</span></label>
+                <input type="range" id="input-school" min="-3" max="3" step="0.1" value="0" oninput="updateVal('school')">
+            </div>
+            <div class="slider-group">
+                <label>距交通设施: <span id="val-traffic">0</span></label>
+                <input type="range" id="input-traffic" min="-3" max="3" step="0.1" value="0" oninput="updateVal('traffic')">
+            </div>
+            <div class="slider-group">
+                <label>周边医疗: <span id="val-medical">0</span></label>
+                <input type="range" id="input-medical" min="-3" max="3" step="0.1" value="0" oninput="updateVal('medical')">
+            </div>
+            <div class="slider-group">
+                <label>小区容积率: <span id="val-far">0</span></label>
+                <input type="range" id="input-far" min="-3" max="3" step="0.1" value="0" oninput="updateVal('far')">
+            </div>
+            <div class="slider-group">
+                <label>小区绿化率: <span id="val-green">0</span></label>
+                <input type="range" id="input-green" min="-3" max="3" step="0.1" value="0" oninput="updateVal('green')">
+            </div>
+
+            <button onclick="calculatePrice()" style="width: 100%; padding: 10px; background-color: #ff7800; color: white; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; margin-top: 10px;">执行 GWR 空间预测</button>
+            <h3 style="text-align: center; margin-bottom: 0;">预测单价: <span id="final-price" style="color: #e91e63; font-size: 1.4em;">---</span> 元/㎡</h3>
+        </div>
+    </div>
+
+    <div id="map"></div>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    
+    <script>
+        // 1. 初始化地图 (中心点大致设在武汉市)
+        const map = L.map('map').setView([30.5928, 114.3055], 11);
+
+        // 2. 加载高德地图底图 (纯前端可用，速度快)
+        L.tileLayer('http://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}', {
+            subdomains: ["1", "2", "3", "4"],
+            attribution: '© 高德地图',
+            maxZoom: 18
+        }).addTo(map);
+
+        // 3. 绘制 ECharts 模型对比图
+        const chartDom = document.getElementById('chart-r2');
+        const myChart = echarts.init(chartDom);
+        myChart.setOption({
+            tooltip: {},
+            xAxis: { type: 'category', data: ['MLR', 'Lasso', 'GWR'] },
+            yAxis: { type: 'value', max: 1 },
+            series: [{
+                data: [0.0454, 0.0454, 0.7043], // 你刚刚跑出来的真实数据！
+                type: 'bar',
+                itemStyle: { color: '#4caf50' },
+                label: { show: true, position: 'top' }
+            }]
+        });
+        // 全局变量，用于存储当前点击的小区数据
+        let currentPointData = null;
+
+        // 更新滑动条旁边显示的数字
+        function updateVal(type) {
+            document.getElementById(`val-${type}`).innerText = document.getElementById(`input-${type}`).value;
+        }
+
+        // 核心预测算法：GWR 前端实时推理
+        window.calculatePrice = function() {
+            if (!currentPointData) {
+                alert("请先在地图上点击选择一个小区节点！");
+                return;
+            }
+
+            const coefs = currentPointData.coefs;
+            const intercept = currentPointData.intercept;
+
+            // 获取用户拖动的滑动条数值 (标准化后的 X 值)
+            const vSchool = parseFloat(document.getElementById('input-school').value);
+            const vTraffic = parseFloat(document.getElementById('input-traffic').value);
+            const vMedical = parseFloat(document.getElementById('input-medical').value);
+            const vFar = parseFloat(document.getElementById('input-far').value);
+            const vGreen = parseFloat(document.getElementById('input-green').value);
+
+            // 应用 GWR 预测公式: Y = β0 + β1*X1 + β2*X2 + ...
+            let predictedPrice = intercept 
+                               + (coefs['离学校距离'] * vSchool)
+                               + (coefs['离交通距离'] * vTraffic)
+                               + (coefs['医疗'] * vMedical)
+                               + (coefs['容积率'] * vFar)
+                               + (coefs['绿化率'] * vGreen);
+
+            // 如果预测出负数（极端情况），做个保底处理
+            if (predictedPrice < 0) predictedPrice = 0;
+
+            // 渲染到界面上，并加上一点动画感
+            document.getElementById('final-price').innerText = predictedPrice.toFixed(2);
+        };
+        // 4. 读取 JSON 数据并在地图上打点
+        fetch('gwr_coefficients.json')
+            .then(response => response.json())
+            .then(data => {
+                console.log("成功加载 GWR 数据：", data.length, "条");
+                
+                // 遍历每一个小区数据
+                // 4. 读取 JSON 数据并在地图上打点
+        fetch('gwr_coefficients.json')
+            .then(response => response.json())
+            .then(data => {
+                console.log("成功加载 GWR 数据：", data.length, "条");
+                
+                // 遍历每一个小区数据
+                data.forEach(point => {
+                    // 在地图上画圆圈标记
+                    const circle = L.circleMarker([point.lat, point.lon], {
+                        radius: 6, // 稍微调大一点点，更好点中
+                        fillColor: "#ff7800",
+                        color: "#fff", // 加个白边，视觉效果更好
+                        weight: 1,
+                        opacity: 1,
+                        fillOpacity: 0.8
+                    }).addTo(map);
+
+                    // 【强化版点击事件】
+                    circle.on('click', function(e) {
+                        // 第一层排雷：在控制台打印出你点的数据，方便随时检查
+                        console.log("您点击了小区节点：", point);
+
+                        try {
+                            // 将当前点击的数据存入全局变量
+                            currentPointData = point;
+                            // 显示计算器面板并更新 ID
+                            document.getElementById('calculator-panel').style.display = 'block';
+                            document.getElementById('calc-id').innerText = point.id;
+                            document.getElementById('final-price').innerText = '---'; // 重置上次的预测结果
+                            const coefs = point.coefs || {};
+                            
+                            // 防御性写法：如果找不到某个系数，默认显示 0.00，防止代码崩溃
+                            const intercept = point.intercept ? point.intercept.toFixed(2) : "0.00";
+                            const schoolCoef = coefs['距学校距离'] ? coefs['距学校距离'].toFixed(2) : "0.00";
+                            const medicalCoef = coefs['医疗'] ? coefs['医疗'].toFixed(2) : "0.00";
+
+                            // 1. 更新左侧面板
+                            document.getElementById('prediction-result').innerHTML = `
+                                您点击了小区 ID: <span style="color:#2196F3; font-size:1.2em;">${point.id}</span> <br><br>
+                                <b>该位置的局部截距 (β0):</b> ${intercept}<br>
+                                <b>距学校距离影响系数:</b> ${schoolCoef}<br>
+                                <b>医疗影响系数:</b> ${medicalCoef}<br>
+                                <hr>
+                                <i>(参数读取成功！下一步可接入房价预测公式)</i>
+                            `;
+
+                            // 2. 在地图上弹出气泡（大幅提升用户体验）
+                            L.popup()
+                                .setLatLng(e.latlng)
+                                .setContent(`<b>小区 ID: ${point.id}</b><br>截距: ${intercept}`)
+                                .openOn(map);
+
+                        } catch (error) {
+                            console.error("处理点击数据时出错:", error);
+                            alert("读取该点数据失败，请按 F12 查看控制台报错。");
+                        }
+                    });
+                });
+            })
+            .catch(error => console.error("读取 JSON 失败", error));
+            })
+            .catch(error => console.error("读取 JSON 失败，请检查文件是否在同级目录并使用 Live Server 运行", error));
+    </script>
+</body>
+</html>
